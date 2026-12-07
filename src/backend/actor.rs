@@ -475,11 +475,16 @@ fn finish_job(
                 state.player.current.as_ref().map(|t| &t.id),
             );
             let Some(id) = id else {
-                // Refill: Connect playback already queued the batch on its device.
+                // Refill: another device's Connect playback already queued the batch.
                 if let Some(run) = discovery.run.as_mut() {
                     run.refilling = false;
                     run.served.extend(ids.iter().cloned());
-                    if !follows_connect(state, player) && q.enqueue(ids, false).is_ok() {
+                    let local = player.as_ref().and_then(|p| p.connect.as_ref());
+                    if let Some(connect) = local.filter(|_| !state.connect.is_remote()) {
+                        if let Err(error) = connect.queue(&ids) {
+                            log::warn!("Discover batch could not be queued: {error}");
+                        }
+                    } else if !follows_connect(state, player) && q.enqueue(ids, false).is_ok() {
                         sync_queue(state, q);
                         checkpoint(store, q, events);
                     }
@@ -1251,8 +1256,9 @@ fn follow_discovery(
         }
     };
     exclude.extend(run.served.iter().cloned());
-    // Connect playback is queued through the Web API on whichever device plays it.
-    let queue_on = connect.then(|| {
+    // This device's Connect playback is queued through Spirc once the batch arrives; another
+    // device's through the Web API, one request per song.
+    let queue_on = state.connect.is_remote().then(|| {
         state
             .connect
             .active_device_id
@@ -1286,8 +1292,8 @@ struct DiscoverRequest {
     /// Heard and already queued tracks.
     exclude: HashSet<SpotifyId>,
     size: usize,
-    /// Connect device whose queue receives the batch; `None` for the first batch, which
-    /// is loaded as a whole, and for the local fallback queue.
+    /// Another Connect device whose queue receives the batch; `None` for the first batch,
+    /// which is loaded as a whole, and for this device, which queues it through Spirc.
     queue_on: Option<Option<String>>,
 }
 

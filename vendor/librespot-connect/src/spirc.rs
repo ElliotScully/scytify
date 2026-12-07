@@ -19,6 +19,7 @@ use crate::{
     protocol::{
         connect::{Cluster, ClusterUpdate, LogoutCommand, SetVolumeCommand},
         context::Context,
+        player::ProvidedTrack,
         explicit_content_pubsub::UserAttributesUpdate,
         playlist4_external::PlaylistModificationInfo,
         social_connect_v2::SessionUpdate,
@@ -138,6 +139,7 @@ enum SpircCommand {
     Load(LoadRequest),
     ClearQueue,
     RemoveQueued { uri: String, occurrence: usize },
+    AddToQueue(Vec<String>),
 }
 
 const CONTEXT_FETCH_THRESHOLD: usize = 2;
@@ -425,6 +427,14 @@ impl Spirc {
             .send(SpircCommand::RemoveQueued { uri, occurrence })?)
     }
 
+    /// Scytify patch: queues `uris` in order after anything already queued, in one state
+    /// update instead of one Web API request per track.
+    ///
+    /// Does nothing if we are not the active device.
+    pub fn add_to_queue(&self, uris: Vec<String>) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::AddToQueue(uris))?)
+    }
+
     /// Acquires the control as active connect device over the transfer flow.
     ///
     /// Does nothing if we are not the active device.
@@ -705,6 +715,16 @@ impl SpircTask {
             SpircCommand::ClearQueue => self.connect_state.clear_queue()?,
             SpircCommand::RemoveQueued { uri, occurrence } => {
                 self.connect_state.remove_queued(&uri, occurrence)?
+            }
+            SpircCommand::AddToQueue(uris) => {
+                let last = uris.len().saturating_sub(1);
+                for (index, uri) in uris.into_iter().enumerate() {
+                    let track = ProvidedTrack {
+                        uri,
+                        ..Default::default()
+                    };
+                    self.connect_state.add_to_queue(track, index == last);
+                }
             }
         };
 

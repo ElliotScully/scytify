@@ -731,6 +731,18 @@ fn edit_spirc_queue(
 ) -> Option<Result<Response, AppError>> {
     let sent = match action {
         Action::ClearQueue => connect.spirc.clear_queue(),
+        // Spirc ignores commands until this device plays; the Web API path reports that.
+        Action::AddToQueue(ids)
+            if state.connect.this_device_id.is_some()
+                && state.connect.active_device_id == state.connect.this_device_id =>
+        {
+            return Some(
+                connect
+                    .queue(ids)
+                    .map(|()| Response::Accepted)
+                    .map_err(|e| safe(ErrorKind::Unavailable, &e)),
+            );
+        }
         Action::RemoveQueued { entry_id } => {
             // `queue_page` numbers the preview from one.
             let queued = &state.connect.queue_preview[..state.connect.queued];

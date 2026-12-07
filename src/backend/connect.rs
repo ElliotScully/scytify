@@ -123,6 +123,16 @@ impl Connect {
         result.map_err(|e| format!("Connect command failed: {e}"))
     }
 
+    /// Queues `tracks` after anything already queued, in one Spirc update.
+    pub fn queue(&self, tracks: &[SpotifyId]) -> Result<(), String> {
+        let uris = tracks
+            .iter()
+            .map(remote::track_uri)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.message)?;
+        self.spirc.add_to_queue(uris).map_err(|e| e.to_string())
+    }
+
     pub fn load(
         &self,
         tracks: Vec<SpotifyId>,
