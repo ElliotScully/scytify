@@ -50,6 +50,8 @@ pub(super) enum Job {
         Result<Vec<Track>, AppError>,
     ),
     Connect(RequestId, u64, Option<String>, playback_auth::Setup),
+    /// A background reconnect after the playback session dropped; it never starts playback.
+    Reconnect(u64, playback_auth::Setup),
     CurrentMetadata(SpotifyId, Result<Vec<Track>, AppError>),
     RemotePoll(u64, u64, Result<super::remote::Observation, AppError>),
     RemoteCommand(
@@ -137,6 +139,9 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
     let mut auth_epoch = 0_u64;
     let mut background_auth: Option<tokio::task::AbortHandle> =
         spawn_bootstrap(&api, auth_epoch, &tokens, &state, &q, &mut jobs);
+    let mut reconnect: Option<tokio::task::AbortHandle> = None;
+    // Paces wake-up refreshes, so a failing refresh is not retried on every observation tick.
+    let mut last_wake_refresh: Option<std::time::Instant> = None;
     let mut last_position_checkpoint = std::time::Instant::now();
     let mut refresh_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     refresh_tick.tick().await;
@@ -164,6 +169,8 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
             && state.player.current.is_none()
             && metadata_requested_for != Some(entry.entry_id)
             && jobs.len() < 4
+            // Until startup sign-in finishes, the saved token may have expired.
+            && matches!(state.auth, AuthState::Ready { .. })
             && let Some(token) = tokens.as_ref()
         {
             metadata_requested_for = Some(entry.entry_id);
@@ -212,6 +219,7 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                     cancelled.clear();
                     login_ids.clear();
                     if let Some(h) = background_auth.take() { h.abort(); }
+                    if let Some(h) = reconnect.take() { h.abort(); }
                     polling = super::remote::Polling::new();
                     state.connect = ConnectState::default();
                 }
@@ -297,7 +305,7 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                     let _ = port.state.send(state.clone());
                 }
                 if spirc && !healthy {
-                    log::warn!("Spotify Connect session ended; reconnecting on next playback request");
+                    log::warn!("Spotify Connect session ended; reconnecting");
                     release_playback(&mut player, &mut player_events, &mut state);
                     let _ = port.state.send(state.clone());
                 }
@@ -306,7 +314,15 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                     state.connect.source = RemoteSource::Polling;
                     let _ = port.state.send(state.clone());
                 }
-                if polling.due() && !recent && jobs.len() < 4
+                // After sleep the access token can be past its expiry before the 30-second
+                // refresh tick runs, so refresh now instead of polling with it.
+                let expired = tokens.as_ref().is_some_and(auth::expiring);
+                if expired && background_auth.is_none()
+                    && last_wake_refresh.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30)) {
+                    background_auth = spawn_refresh(&api, auth_epoch, &tokens, &state, &mut jobs);
+                    if background_auth.is_some() { last_wake_refresh = Some(std::time::Instant::now()); }
+                }
+                if polling.due() && !recent && !expired && jobs.len() < 4
                     && matches!(state.auth, AuthState::Ready { .. })
                     && let Some(token) = tokens.as_ref() {
                     polling.pending = true;
@@ -323,12 +339,13 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                 if background_auth.is_none() && jobs.len() < 4 && matches!(state.auth, AuthState::Retrying { .. }) {
                     background_auth = spawn_bootstrap(&api, auth_epoch, &tokens, &state, &q, &mut jobs);
                     let _ = port.state.send(state.clone());
-                } else if background_auth.is_none() && jobs.len() < 4 && api.identity_wait().is_none()
-                    && matches!(state.auth, AuthState::Ready { .. })
-                    && let (Some(t), Some(cid)) = (tokens.clone().filter(auth::expiring), state.settings.client_id.clone()) {
-                        let a=api.clone(); let epoch=auth_epoch;
-                        background_auth = Some(jobs.spawn(async move{Job::Refresh(epoch, refresh_ready(a,cid,t).await)}));
-                    }
+                } else if background_auth.is_none() {
+                    background_auth = spawn_refresh(&api, auth_epoch, &tokens, &state, &mut jobs);
+                }
+                if reconnect.as_ref().is_some_and(|h| h.is_finished()) { reconnect = None; }
+                if reconnect.is_none() {
+                    reconnect = spawn_reconnect(auth_epoch, &state, &q, &player, &mut jobs);
+                }
             }
             _ = port.events.closed() => {
                 jobs.abort_all(); if let Some(p) = &player { p.stop(); }
@@ -994,6 +1011,30 @@ fn finish_job(
                 }
             }
         }
+        Job::Reconnect(epoch, setup) => {
+            // A login, play request or authorization may have installed a session meanwhile.
+            if epoch != auth_epoch
+                || player.is_some()
+                || !matches!(state.connect.playback_auth, PlaybackAuth::Ready)
+            {
+                if let Ok(extra) = setup.playback {
+                    extra.stop();
+                }
+                return;
+            }
+            if setup.playback.is_err() {
+                // Usually offline; keep the consent and try again on a later tick. Spotify
+                // may have rotated the refresh token, so the record is still saved.
+                if let Some(record) = setup.record
+                    && let Err(error) = auth::Vault::store_entry(auth::PLAYBACK_ENTRY, &record)
+                {
+                    log::warn!("could not save playback credentials: {error}");
+                }
+                log::info!("Spotify Connect reconnect failed; retrying shortly");
+                return;
+            }
+            install_session(setup, q, state, events, player, player_events);
+        }
         Job::PlaybackAuthorization(id, epoch, setup) => {
             handles.remove(&id);
             if cancelled.remove(&id) || epoch != auth_epoch {
@@ -1307,20 +1348,7 @@ fn apply_login(
             }
             *tokens = Some(t);
             state.auth = AuthState::Ready { user_id: uid };
-            if let Ok(mut p) = install_playback(p, state, events) {
-                p.set_volume(q.snapshot.volume);
-                install_connect_state(&p, state, events);
-                *player_events = p.take_events();
-                if let Some(old) = player.take() {
-                    old.stop();
-                }
-                *player = Some(p);
-                if q.snapshot.current.is_some()
-                    && player.as_ref().is_none_or(|p| p.connect.is_none())
-                {
-                    load_current(q, state, player, false);
-                }
-            }
+            install_session(p, q, state, events, player, player_events);
             if let Some(id) = id {
                 emit(
                     events,
@@ -1387,6 +1415,54 @@ fn spawn_bootstrap(
     Some(jobs.spawn(async move {
         let (t, result) = bootstrap_ready(api, cid, t, current).await;
         Job::Bootstrap(epoch, t, result)
+    }))
+}
+
+/// Refreshes an expiring access token in the background, when nothing blocks it.
+fn spawn_refresh(
+    api: &api::Api,
+    epoch: u64,
+    tokens: &Option<auth::Tokens>,
+    state: &AppState,
+    jobs: &mut JoinSet<Job>,
+) -> Option<tokio::task::AbortHandle> {
+    if jobs.len() >= 4
+        || api.identity_wait().is_some()
+        || !matches!(state.auth, AuthState::Ready { .. })
+    {
+        return None;
+    }
+    let t = tokens.clone().filter(auth::expiring)?;
+    let cid = state.settings.client_id.clone()?;
+    let api = api.clone();
+    Some(jobs.spawn(async move { Job::Refresh(epoch, refresh_ready(api, cid, t).await) }))
+}
+
+/// Reconnects a dropped playback session, so Spotify's playlists, Discover and this
+/// device in Spotify Connect keep working without a play request first.
+fn spawn_reconnect(
+    epoch: u64,
+    state: &AppState,
+    q: &Queue,
+    player: &Option<playback::Playback>,
+    jobs: &mut JoinSet<Job>,
+) -> Option<tokio::task::AbortHandle> {
+    let AuthState::Ready { user_id } = &state.auth else {
+        return None;
+    };
+    if player.is_some()
+        || jobs.len() >= 4
+        || !matches!(state.connect.playback_auth, PlaybackAuth::Ready)
+    {
+        return None;
+    }
+    let cid = state.settings.client_id.clone()?;
+    let (user_id, volume) = (user_id.clone(), q.snapshot.volume);
+    Some(jobs.spawn(async move {
+        Job::Reconnect(
+            epoch,
+            playback_auth::connect(cid, user_id, volume, false).await,
+        )
     }))
 }
 
@@ -1939,6 +2015,30 @@ pub(super) fn safe(kind: ErrorKind, message: &str) -> AppError {
 
 /// Saves credentials on the actor after epoch validation, so logout cannot be undone
 /// by an old authorization job finishing late.
+/// Installs a playback session without starting playback, replacing any older one.
+fn install_session(
+    setup: playback_auth::Setup,
+    q: &Queue,
+    state: &mut AppState,
+    events: &tokio::sync::mpsc::Sender<Event>,
+    player: &mut Option<playback::Playback>,
+    player_events: &mut Option<librespot_playback::player::PlayerEventChannel>,
+) {
+    let Ok(mut p) = install_playback(setup, state, events) else {
+        return;
+    };
+    p.set_volume(q.snapshot.volume);
+    install_connect_state(&p, state, events);
+    *player_events = p.take_events();
+    if let Some(old) = player.take() {
+        old.stop();
+    }
+    *player = Some(p);
+    if q.snapshot.current.is_some() && player.as_ref().is_none_or(|p| p.connect.is_none()) {
+        load_current(q, state, player, false);
+    }
+}
+
 fn install_playback(
     setup: playback_auth::Setup,
     state: &mut AppState,
