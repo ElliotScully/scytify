@@ -337,6 +337,30 @@ impl Storage {
         }
         Ok(totals)
     }
+    /// Whether any device recorded a listen of `track` that started between `from` and `to`.
+    pub(crate) fn has_listen_between(
+        &self,
+        track: &SpotifyId,
+        from: i64,
+        to: i64,
+    ) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM listens WHERE track_id=?1 AND started_at BETWEEN ?2 AND ?3)",
+                params![track.0, from, to],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+    /// A small piece of text kept beside the settings, such as a progress marker.
+    pub(crate) fn text(&self, key: &str) -> Result<Option<String>, String> {
+        self.get_json(key)?
+            .map(|v| String::from_utf8(v).map_err(|_| format!("stored {key} is corrupt")))
+            .transpose()
+    }
+    pub(crate) fn set_text(&self, key: &str, value: &str) -> Result<(), String> {
+        self.put_json(key, value.as_bytes())
+    }
     /// Listening time since `since` by local hour of day when each listen started.
     pub(crate) fn listen_hours(&self, since: i64) -> Result<[u64; 24], String> {
         let mut statement = self

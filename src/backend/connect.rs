@@ -232,6 +232,11 @@ impl Drop for Connect {
     }
 }
 
+/// Whether a Spotify Connect device is a Scytify app, which records its own listening.
+pub(super) fn is_scytify_device(name: &str) -> bool {
+    name.starts_with("Scytify (")
+}
+
 pub(super) fn device_name() -> String {
     let hostname = std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "Computer".into());
     format!(

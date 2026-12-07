@@ -178,6 +178,32 @@ async fn run(
     }
 }
 
+/// Links this device into the group of the device whose link code is `code`, then pulls
+/// what that device has. For the headless server, which has no settings page.
+pub(super) async fn join(store: Storage, code: &str) -> Result<(), String> {
+    let (address, key) = parse_code(code)?;
+    let shared = Shared {
+        store: Mutex::new(store),
+        key: Mutex::new(None),
+        address: Mutex::new(tailscale_ip().map(|ip| format!("{ip}:{PORT}"))),
+        revision: Mutex::new(0),
+    };
+    store_key(&shared, Some(key))?;
+    enable(&shared, true)?;
+    exchange(&shared, &address, None).await
+}
+
+/// This device's link code, once sync is on and Tailscale is connected.
+pub(super) fn link_code(store: &Storage) -> Result<Option<String>, String> {
+    if !store.sync_enabled()? {
+        return Ok(None);
+    }
+    let key = Vault::load_entry::<String>(KEY_ENTRY)?;
+    Ok(tailscale_ip()
+        .zip(key)
+        .map(|(ip, key)| format!("{ip}:{PORT}/{key}")))
+}
+
 /// Turns sync on or off, creating a group key the first time.
 fn enable(shared: &Shared, on: bool) -> Result<(), String> {
     shared.store().set_sync_enabled(on)?;

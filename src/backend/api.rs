@@ -325,6 +325,26 @@ impl Api {
             .collect())
     }
 
+    /// The last 50 songs played, oldest first, each with when it was played (seconds since
+    /// the epoch). Spotify lists only songs heard for 30 seconds or more.
+    pub(crate) async fn recent_plays(&self, token: &str) -> Result<Vec<(Track, i64)>, AppError> {
+        let v = self
+            .get_json(token, "me/player/recently-played?limit=50")
+            .await?;
+        let mut plays: Vec<(Track, i64)> = v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let track = parse_track(&item["track"])?;
+                let played_at = item["played_at"].as_str()?;
+                Some((track, parse_rfc3339(played_at)?))
+            })
+            .collect();
+        plays.sort_by_key(|(_, at)| *at);
+        Ok(plays)
+    }
+
     /// Saves an item to Your Library or removes it, through the URI-based library
     /// endpoint that replaced the per-type ones (`me/tracks`, `playlists/{id}/followers`).
     pub(crate) async fn set_saved(
@@ -1597,5 +1617,50 @@ mod tests {
         assert!(e.message.contains("sign in again"));
         let other = library_scope(err(ErrorKind::Network, "down"));
         assert_eq!(other.message, "down");
+    }
+}
+
+/// Seconds since the epoch of a UTC timestamp like `2026-12-06T18:32:05.123Z`.
+fn parse_rfc3339(value: &str) -> Option<i64> {
+    let (date, time) = value.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let mut time = time.splitn(3, ':');
+    let hour = time.next()?.parse::<i64>().ok()?;
+    let minute = time.next()?.parse::<i64>().ok()?;
+    let second = time.next()?.split('.').next()?.parse::<i64>().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+#[cfg(test)]
+mod time_tests {
+    #[test]
+    fn played_at_timestamps_parse_to_unix_seconds() {
+        assert_eq!(super::parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            super::parse_rfc3339("2026-12-06T18:32:05.123Z"),
+            Some(1_796_581_925)
+        );
+        assert_eq!(
+            super::parse_rfc3339("2024-02-29T12:00:00Z"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(super::parse_rfc3339("garbage"), None);
     }
 }

@@ -277,7 +277,12 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                     }
                     let _ = port.state.send(state.clone());
                 }
-                listening.observe(&state.player, playback::position_at(&state.player, now), now, &store);
+                // Only this device's playback is recorded here; the server records other devices.
+                if state.connect.is_remote() {
+                    listening.finish(&store, now);
+                } else {
+                    listening.observe(&state.player, playback::position_at(&state.player, now), now, &store);
+                }
                 if follow_discovery(auth_epoch, &mut discovery, &api, &store, &q, &mut state, &tokens, &player, &mut jobs) {
                     let _ = port.state.send(state.clone());
                 }

@@ -1,0 +1,12 @@
+[Unit]
+Description=Scytify listening server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/scytify-server run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

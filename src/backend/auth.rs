@@ -29,7 +29,64 @@ pub(crate) struct Tokens {
     pub expires_at: u64,
 }
 
-/// Secret-Service-only token vault. Errors remain actionable and never include secret values.
+/// Directory of the file-backed vault, when the process uses one instead of the OS store.
+static FILE_VAULT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps credentials in owner-only files under `dir` instead of the OS credential store.
+/// For the headless server, which has no Secret Service. Call once, before any access.
+pub(crate) fn use_file_vault(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    FILE_VAULT
+        .set(dir.to_owned())
+        .map_err(|_| "the credential vault is already chosen".into())
+}
+
+fn vault_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
+fn read_vault_file(dir: &std::path::Path, name: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(vault_file(dir, name)) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read credentials: {e}")),
+    }
+}
+
+/// Writes through a temporary file so a crash never leaves half a record.
+fn write_vault_file(dir: &std::path::Path, name: &str, raw: &str) -> Result<(), String> {
+    use std::io::Write;
+    let path = vault_file(dir, name);
+    let temporary = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(&temporary)
+        .map_err(|e| format!("could not save credentials: {e}"))?;
+    file.write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("could not save credentials: {e}"))?;
+    std::fs::rename(&temporary, &path).map_err(|e| format!("could not save credentials: {e}"))
+}
+
+fn delete_vault_file(dir: &std::path::Path, name: &str) -> Result<(), String> {
+    match std::fs::remove_file(vault_file(dir, name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not delete credentials: {e}")),
+    }
+}
+
+/// Token vault in the OS credential store, or in files for the headless server. Errors
+/// remain actionable and never include secret values.
 pub(crate) struct Vault;
 impl Vault {
     /// Loads the Web API record, independent of playback authorization.
@@ -42,6 +99,13 @@ impl Vault {
     pub(super) fn load_entry<T: serde::de::DeserializeOwned>(
         name: &str,
     ) -> Result<Option<T>, String> {
+        if let Some(dir) = FILE_VAULT.get() {
+            return read_vault_file(dir, name)?
+                .map(|raw| {
+                    serde_json::from_str(&raw).map_err(|_| "credential record is corrupt".into())
+                })
+                .transpose();
+        }
         secret_service(|| {
             let e = Entry::new(SERVICE, name).map_err(safe_keyring)?;
             let raw = match e.get_password() {
@@ -59,6 +123,9 @@ impl Vault {
     }
     pub(super) fn store_entry<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
         let raw = serde_json::to_string(value).map_err(|_| "could not encode credentials")?;
+        if let Some(dir) = FILE_VAULT.get() {
+            return write_vault_file(dir, name, &raw);
+        }
         secret_service(|| {
             Entry::new(SERVICE, name)
                 .map_err(safe_keyring)?
@@ -67,6 +134,9 @@ impl Vault {
         })
     }
     pub(super) fn delete_entry(name: &str) -> Result<(), String> {
+        if let Some(dir) = FILE_VAULT.get() {
+            return delete_vault_file(dir, name);
+        }
         secret_service(|| {
             let entry = Entry::new(SERVICE, name).map_err(safe_keyring)?;
             match entry.delete_credential() {
@@ -77,6 +147,9 @@ impl Vault {
     }
     /// Attempts every entry even if one deletion fails. No network revocation is claimed.
     pub(crate) fn clear() -> Result<(), String> {
+        if let Some(dir) = FILE_VAULT.get() {
+            return clear_entries(|name| delete_vault_file(dir, name));
+        }
         secret_service(|| {
             clear_entries(|name| {
                 let e = Entry::new(SERVICE, name).map_err(safe_keyring)?;
@@ -131,14 +204,19 @@ fn safe_keyring(_: keyring::Error) -> String {
     }
 }
 
-/// Runs Spotify authorization-code PKCE against an already configured public developer client ID.
-pub(crate) async fn authorize(client_id: &str) -> Result<Tokens, String> {
+/// A started PKCE sign-in: the page to open, and what finishing it needs.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PendingLogin {
+    pub url: String,
+    verifier: String,
+    state: String,
+}
+
+/// Prepares Spotify authorization-code PKCE against a configured public developer client ID.
+pub(crate) fn begin_login(client_id: &str) -> Result<PendingLogin, String> {
     if client_id.is_empty() || !client_id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("invalid Spotify client ID".into());
     }
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, REDIRECT_PORT))
-        .await
-        .map_err(|_| format!("cannot bind loopback callback port {REDIRECT_PORT}"))?;
     let mut random = [0u8; 32];
     rand::rng().fill_bytes(&mut random);
     let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
@@ -156,7 +234,36 @@ pub(crate) async fn authorize(client_id: &str) -> Result<Tokens, String> {
         .append_pair("code_challenge", &challenge)
         .append_pair("state", &state)
         .append_pair("scope", SCOPES);
-    open::that(u.as_str()).map_err(|_| "could not open the system browser")?;
+    Ok(PendingLogin {
+        url: u.into(),
+        verifier,
+        state,
+    })
+}
+
+/// The authorization code in a callback address, once its state matches the sign-in.
+pub(crate) fn callback_code(pending: &PendingLogin, callback: &url::Url) -> Result<String, String> {
+    let ok = callback.path() == "/callback"
+        && callback
+            .query_pairs()
+            .any(|(k, v)| k == "state" && v == pending.state);
+    if !ok {
+        return Err("authorization state mismatch".into());
+    }
+    callback
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .ok_or_else(|| "authorization was denied".into())
+}
+
+/// Runs Spotify authorization-code PKCE against an already configured public developer client ID.
+pub(crate) async fn authorize(client_id: &str) -> Result<Tokens, String> {
+    let pending = begin_login(client_id)?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, REDIRECT_PORT))
+        .await
+        .map_err(|_| format!("cannot bind loopback callback port {REDIRECT_PORT}"))?;
+    open::that(&pending.url).map_err(|_| "could not open the system browser")?;
     let (mut stream, _) =
         tokio::time::timeout(std::time::Duration::from_secs(180), listener.accept())
             .await
@@ -175,21 +282,22 @@ pub(crate) async fn authorize(client_id: &str) -> Result<Tokens, String> {
         .ok_or("invalid callback")?;
     let cb =
         url::Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| "invalid callback")?;
-    let ok = cb.path() == "/callback" && cb.query_pairs().any(|(k, v)| k == "state" && v == state);
-    let code = cb
-        .query_pairs()
-        .find(|(k, _)| k == "code")
-        .map(|(_, v)| v.into_owned());
-    let response = if ok && code.is_some() {
+    let code = callback_code(&pending, &cb);
+    let response = if code.is_ok() {
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 42\r\nConnection: close\r\n\r\nAuthorization complete. Return to the app."
     } else {
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 21\r\nConnection: close\r\n\r\nAuthorization failed."
     };
     let _ = stream.write_all(response.as_bytes()).await;
-    if !ok {
-        return Err("authorization state mismatch".into());
-    }
-    let code = code.ok_or("authorization was denied")?;
+    finish_login(client_id, &pending, &code?).await
+}
+
+/// Exchanges an authorization code from `pending`'s sign-in for tokens.
+pub(crate) async fn finish_login(
+    client_id: &str,
+    pending: &PendingLogin,
+    code: &str,
+) -> Result<Tokens, String> {
     #[derive(Deserialize)]
     struct Reply {
         access_token: String,
@@ -199,9 +307,9 @@ pub(crate) async fn authorize(client_id: &str) -> Result<Tokens, String> {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("client_id", client_id)
         .append_pair("grant_type", "authorization_code")
-        .append_pair("code", &code)
+        .append_pair("code", code)
         .append_pair("redirect_uri", REDIRECT_URI)
-        .append_pair("code_verifier", &verifier)
+        .append_pair("code_verifier", &pending.verifier)
         .finish();
     let r = token_client()?
         .post("https://accounts.spotify.com/api/token")

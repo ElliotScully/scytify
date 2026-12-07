@@ -136,6 +136,34 @@ RUST_LOG=librespot=debug,scytify=debug cargo run --release --locked 2> /tmp/scyt
 The Connect failure is logged at warn level. Review account and device metadata in
 the log before sharing it. See `BACKEND.md` for fallback behavior and limitations.
 
+## Listening server
+
+`scytify-server` is a headless companion for an always-on Linux machine. It joins the
+Tailscale listening sync as one more device, so every computer gets the full history even
+when they are never on at the same time. It also records listening on devices without
+Scytify, such as the Spotify app on a phone: it checks Spotify's player every few
+seconds (every 15 while idle) and times what plays, skipping devices named `Scytify (…)`,
+which record themselves. Every 15 minutes it reads Spotify's recently played list and
+adds songs no device recorded, such as ones played offline; those count as full plays.
+Scytify apps record only playback on their own computer, not devices they control.
+
+```sh
+cargo build --release --locked --bin scytify-server
+install -Dm755 target/release/scytify-server ~/.local/bin/scytify-server
+scytify-server login --client-id <your client ID>   # open the printed page in any browser
+scytify-server login --callback '<address the browser ended on>'
+scytify-server join <link code from Scytify's sync settings>
+install -Dm644 packaging/scytify-server.service ~/.config/systemd/user/scytify-server.service
+systemctl --user enable --now scytify-server
+scytify-server status
+```
+
+The sign-in redirect fails to load in the browser; copy its address from the address bar.
+Data and credentials (owner-only files, since servers lack a Secret Service) live in
+`~/.local/share/scytify-server`. The server needs Tailscale. Building it needs the same
+libraries as the app; without root, unpack `libasound2-dev` with `apt-get download` and
+`dpkg -x` and point `PKG_CONFIG_PATH` at its `alsa.pc`.
+
 ## Validation
 
 ```sh

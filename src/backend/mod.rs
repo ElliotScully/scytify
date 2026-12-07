@@ -9,6 +9,7 @@ mod playback;
 mod playback_auth;
 mod queue;
 mod remote;
+pub mod server;
 mod stats;
 mod storage;
 mod sync;
