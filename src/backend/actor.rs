@@ -5,6 +5,13 @@ use crate::{contracts::*, domain::*};
 use std::collections::{HashMap, HashSet};
 use tokio::task::JoinSet;
 
+/// A longer gap between 100 ms observation ticks means the process was suspended.
+const SLEEP_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long after waking a dropped session is blamed on sleep rather than the network.
+const WAKE_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a song interrupted by a dropped session waits for the reconnect to resume.
+const RESUME_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
 type BootstrapResult = Result<(auth::Tokens, String, playback_auth::Setup, Vec<Track>), AppError>;
 
 pub(super) enum Job {
@@ -50,7 +57,8 @@ pub(super) enum Job {
         Result<Vec<Track>, AppError>,
     ),
     Connect(RequestId, u64, Option<String>, playback_auth::Setup),
-    /// A background reconnect after the playback session dropped; it never starts playback.
+    /// A background reconnect after the playback session dropped. It resumes only songs
+    /// the drop interrupted, which are left Loading until then.
     Reconnect(u64, playback_auth::Setup),
     CurrentMetadata(SpotifyId, Result<Vec<Track>, AppError>),
     RemotePoll(u64, u64, Result<super::remote::Observation, AppError>),
@@ -140,6 +148,11 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
     let mut background_auth: Option<tokio::task::AbortHandle> =
         spawn_bootstrap(&api, auth_epoch, &tokens, &state, &q, &mut jobs);
     let mut reconnect: Option<tokio::task::AbortHandle> = None;
+    // Instants and timers stop during sleep; the wall clock shows when the Mac woke.
+    let mut last_wall = std::time::SystemTime::now();
+    let mut woke_at: Option<std::time::Instant> = None;
+    // A song the dropped session interrupted resumes only if it reconnects before this.
+    let mut resume_until: Option<std::time::Instant> = None;
     // Paces wake-up refreshes, so a failing refresh is not retried on every observation tick.
     let mut last_wake_refresh: Option<std::time::Instant> = None;
     let mut last_position_checkpoint = std::time::Instant::now();
@@ -271,6 +284,18 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
             }
             _ = observation_tick.tick() => {
                 let now = std::time::Instant::now();
+                let wall = std::time::SystemTime::now();
+                if wall.duration_since(last_wall).is_ok_and(|gap| gap >= SLEEP_GAP) {
+                    woke_at = Some(now);
+                }
+                last_wall = wall;
+                if resume_until.is_some_and(|until| now >= until) {
+                    resume_until = None;
+                    if player.is_none() && state.player.status == PlaybackStatus::Loading {
+                        state.player.status = PlaybackStatus::Paused;
+                        let _ = port.state.send(state.clone());
+                    }
+                }
                 if playback::settle_finished(&mut state.player, now) {
                     if !state.connect.is_remote() {
                         q.snapshot.position_ms = state.player.position_ms;
@@ -311,7 +336,17 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                 }
                 if spirc && !healthy {
                     log::warn!("Spotify Connect session ended; reconnecting");
-                    release_playback(&mut player, &mut player_events, &mut state);
+                    let was_playing = release_playback(&mut q, &mut player, &mut player_events, &mut state);
+                    checkpoint(&store, &q, &port.events);
+                    // Sleep drops the session too, and music should not start by itself on wake.
+                    let woke = woke_at.is_some_and(|at| now.saturating_duration_since(at) < WAKE_GRACE);
+                    if was_playing && !woke {
+                        state.player.status = PlaybackStatus::Loading;
+                        resume_until = Some(now + RESUME_WINDOW);
+                    }
+                    if reconnect.as_ref().is_none_or(|h| h.is_finished()) {
+                        reconnect = spawn_reconnect(auth_epoch, &state, &q, &player, &mut jobs);
+                    }
                     let _ = port.state.send(state.clone());
                 }
                 let recent = super::connect::live_recent(polling.last_live, healthy);
@@ -371,7 +406,7 @@ pub(super) async fn run(mut port: BackendPort) -> Result<(), AppError> {
                         let _ = port.state.send(state.clone());
                     }
                     None => {
-                        release_playback(&mut player, &mut player_events, &mut state);
+                        release_playback(&mut q, &mut player, &mut player_events, &mut state);
                         state.connect.playback_auth = PlaybackAuth::Failed("Local audio session disconnected; enable playback again to reconnect".into());
                         emit(&port.events, Event::Notice(safe(ErrorKind::Unavailable, "audio player event channel closed")));
                         let _ = port.state.send(state.clone());
@@ -824,7 +859,7 @@ fn finish_job(
             }
             if epoch != auth_epoch
                 || revision != state.player.queue_revision
-                || device != state.connect.active_device_id
+                || taken_over(&device, state)
             {
                 emit(
                     events,
@@ -891,7 +926,7 @@ fn finish_job(
             }
             if epoch != auth_epoch
                 || revision != state.player.queue_revision
-                || device != state.connect.active_device_id
+                || taken_over(&device, state)
             {
                 emit(
                     events,
@@ -967,7 +1002,7 @@ fn finish_job(
             if cancelled.remove(&id) || epoch != auth_epoch {
                 return;
             }
-            if device != state.connect.active_device_id {
+            if taken_over(&device, state) {
                 emit(
                     events,
                     Event::Completed {
@@ -1043,7 +1078,9 @@ fn finish_job(
                 log::info!("Spotify Connect reconnect failed; retrying shortly");
                 return;
             }
-            install_session(setup, q, state, events, player, player_events);
+            let resume =
+                state.player.status == PlaybackStatus::Loading && !state.connect.is_remote();
+            install_session(setup, q, state, events, player, player_events, resume);
         }
         Job::PlaybackAuthorization(id, epoch, setup) => {
             handles.remove(&id);
@@ -1359,7 +1396,7 @@ fn apply_login(
             }
             *tokens = Some(t);
             state.auth = AuthState::Ready { user_id: uid };
-            install_session(p, q, state, events, player, player_events);
+            install_session(p, q, state, events, player, player_events, false);
             if let Some(id) = id {
                 emit(
                     events,
@@ -1995,13 +2032,21 @@ fn validate_artwork_url(u: &url::Url) -> Result<(), AppError> {
         Ok(())
     }
 }
-/// Constructs a display-safe application error without secret context.
-/// Drops a dead local player so the next playback request opens a fresh session.
+/// Whether another device took over playback since a local request captured `device`.
+/// A reconnect can change this device's own ID meanwhile, which is no reason to fail.
+fn taken_over(device: &Option<String>, state: &AppState) -> bool {
+    *device != state.connect.active_device_id && state.connect.is_remote()
+}
+
+/// Drops a dead local player so the next playback request opens a fresh session. This
+/// device's song and position are kept, paused, so play continues where the audio
+/// stopped. Returns whether this device was playing.
 fn release_playback(
+    q: &mut Queue,
     player: &mut Option<playback::Playback>,
     player_events: &mut Option<librespot_playback::player::PlayerEventChannel>,
     state: &mut AppState,
-) {
+) -> bool {
     *player_events = None;
     if let Some(p) = player.take() {
         p.stop();
@@ -2011,11 +2056,19 @@ fn release_playback(
         super::connect::device_name(),
         state.player.volume,
     );
-    if !state.connect.is_remote() {
-        state.player.status = PlaybackStatus::Stopped;
+    if state.connect.is_remote() {
+        return false;
     }
+    let was_playing = state.player.status == PlaybackStatus::Playing;
+    playback::advance_anchor(&mut state.player, std::time::Instant::now());
+    q.snapshot.position_ms = state.player.position_ms;
+    if state.player.status != PlaybackStatus::Stopped {
+        state.player.status = PlaybackStatus::Paused;
+    }
+    was_playing
 }
 
+/// Constructs a display-safe application error without secret context.
 pub(super) fn safe(kind: ErrorKind, message: &str) -> AppError {
     AppError {
         kind,
@@ -2026,7 +2079,8 @@ pub(super) fn safe(kind: ErrorKind, message: &str) -> AppError {
 
 /// Saves credentials on the actor after epoch validation, so logout cannot be undone
 /// by an old authorization job finishing late.
-/// Installs a playback session without starting playback, replacing any older one.
+/// Installs a playback session, replacing any older one. `play` resumes the current
+/// song; otherwise only the local decoder loads it, paused.
 fn install_session(
     setup: playback_auth::Setup,
     q: &Queue,
@@ -2034,6 +2088,7 @@ fn install_session(
     events: &tokio::sync::mpsc::Sender<Event>,
     player: &mut Option<playback::Playback>,
     player_events: &mut Option<librespot_playback::player::PlayerEventChannel>,
+    play: bool,
 ) {
     let Ok(mut p) = install_playback(setup, state, events) else {
         return;
@@ -2045,8 +2100,9 @@ fn install_session(
         old.stop();
     }
     *player = Some(p);
-    if q.snapshot.current.is_some() && player.as_ref().is_none_or(|p| p.connect.is_none()) {
-        load_current(q, state, player, false);
+    if q.snapshot.current.is_some() && (play || player.as_ref().is_none_or(|p| p.connect.is_none()))
+    {
+        load_current(q, state, player, play);
     }
 }
 
@@ -2189,6 +2245,68 @@ mod regression_tests {
             state.connect.this_device_id.as_deref(),
             Some(super::super::transfer::LOCAL_DEVICE_ID)
         );
+    }
+
+    /// Seen in the log: after Spotify closed the Connect session, the app showed "Playing on
+    /// another device" and sent pause/next to its own dead device ID, which answered 404.
+    #[test]
+    fn dropped_session_stays_local_and_pauses_where_the_audio_stopped() {
+        let mut state = super::super::initial_state();
+        state.connect.playback_auth = PlaybackAuth::Ready;
+        state
+            .connect
+            .ensure_local_device("spotify-id", "App".into(), 0.5);
+        state.connect.activate_this_device();
+        state.player.current = Some(Track {
+            id: SpotifyId("song".into()),
+            name: "Song".into(),
+            artists: Vec::new(),
+            album: None,
+            duration_ms: 210_000,
+            playable: true,
+            source_index: None,
+        });
+        state.player.status = PlaybackStatus::Playing;
+        state.player.position_ms = 190_000;
+        state.player.observed_at = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        let mut q = Queue::empty(1);
+
+        assert!(release_playback(&mut q, &mut None, &mut None, &mut state));
+        assert!(!state.connect.is_remote());
+        assert!(!super::super::remote::routes_remote(&state, &Action::Pause));
+        assert_eq!(state.player.status, PlaybackStatus::Paused);
+        assert!((193_000..195_000).contains(&state.player.position_ms));
+        assert_eq!(q.snapshot.position_ms, state.player.position_ms);
+
+        // The background reconnect registers the real ID again, still as the active device.
+        state
+            .connect
+            .ensure_local_device("spotify-id", "App".into(), 0.5);
+        assert_eq!(
+            state.connect.active_device_id.as_deref(),
+            Some("spotify-id")
+        );
+        assert!(!state.connect.is_remote());
+        assert!(!taken_over(
+            &Some(super::super::transfer::LOCAL_DEVICE_ID.into()),
+            &state
+        ));
+    }
+
+    #[test]
+    fn dropped_session_leaves_another_devices_playback_alone() {
+        let mut state = super::super::initial_state();
+        state
+            .connect
+            .ensure_local_device("spotify-id", "App".into(), 0.5);
+        state.connect.active_device_id = Some("phone".into());
+        state.player.status = PlaybackStatus::Playing;
+        let mut q = Queue::empty(1);
+
+        assert!(!release_playback(&mut q, &mut None, &mut None, &mut state));
+        assert_eq!(state.connect.active_device_id.as_deref(), Some("phone"));
+        assert_eq!(state.player.status, PlaybackStatus::Playing);
+        assert!(taken_over(&Some("spotify-id".into()), &state));
     }
 
     #[test]

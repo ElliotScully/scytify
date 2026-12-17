@@ -202,7 +202,12 @@ pub struct ConnectState {
 
 impl ConnectState {
     /// Keeps the local decoder selectable even before Spotify registers its Connect device.
+    /// When this app owned playback under its old ID, it keeps owning it under the new
+    /// one; otherwise a dropped or restored session looks like an unnamed remote device.
     pub fn ensure_local_device(&mut self, id: &str, name: String, volume: f32) {
+        if self.this_device_id.is_some() && self.active_device_id == self.this_device_id {
+            self.active_device_id = Some(id.into());
+        }
         self.this_device_id = Some(id.into());
         let has_real = self
             .devices

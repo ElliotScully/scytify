@@ -283,13 +283,18 @@ fn valid_device(id: &str) -> Result<&str, AppError> {
 }
 
 fn playback_scope(error: AppError) -> AppError {
-    if error.kind == ErrorKind::Permission {
-        err(
+    match error.kind {
+        ErrorKind::Permission => err(
             ErrorKind::Permission,
             "Spotify denied playback access. Sign out and sign in again to grant user-read-playback-state, user-modify-playback-state and user-read-currently-playing; Premium and app authorization are also required.",
-        )
-    } else {
-        error
+        ),
+        // Player endpoints answer 404 when the target device has gone offline or
+        // nothing is active, not when an item is missing.
+        ErrorKind::Unavailable => err(
+            ErrorKind::Unavailable,
+            "That device is no longer available; choose a device to play on",
+        ),
+        _ => error,
     }
 }
 
@@ -930,6 +935,12 @@ mod tests {
                 play: true
             }
         ));
+    }
+    #[test]
+    fn player_404_names_the_missing_device() {
+        let error = playback_scope(err(ErrorKind::Unavailable, "generic"));
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(error.message.contains("device is no longer available"));
     }
     #[test]
     fn fallback_recovers_and_honors_rate_limit_and_hidden_cadence() {
